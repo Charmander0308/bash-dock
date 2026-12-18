@@ -1,8 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Windows.Forms;
 
 static class N
@@ -47,6 +51,172 @@ interface ITaskbarList { void HrInit(); void AddTab(IntPtr h); void DeleteTab(In
 [ComImport, Guid("56FDF344-FD6D-11d0-958A-006097C9A090")]
 class TaskbarList { }
 
+// working time of the Claude Code sessions running in docked windows, read from their transcripts
+class AgentTime
+{
+    public class Log { public long Offset; public DateTime Last; public bool Working; }
+
+    static readonly TimeSpan Gap = TimeSpan.FromMinutes(15);
+    static readonly Regex TypeRx = new Regex("\"type\":\"(user|assistant)\""), TsRx = new Regex("\"timestamp\":\"([^\"]+)\""),
+        StopRx = new Regex("\"stop_reason\":\"(\\w+)\""), SidRx = new Regex("\"sessionId\":\"([0-9a-f-]+)\"");
+    static readonly string Home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
+    readonly string store = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BashDock", "agent-time.txt");
+    readonly Dictionary<string, Log> logs = new Dictionary<string, Log>();
+    readonly SortedDictionary<string, double> days = new SortedDictionary<string, double>();
+    DateTime lastPoll = DateTime.UtcNow;
+    public double Today, Total;
+
+    public AgentTime()
+    {
+        if (File.Exists(store))
+            foreach (var l in File.ReadAllLines(store))
+            {
+                var c = l.Split(' ');
+                double v;
+                if (c.Length == 2 && double.TryParse(c[1], NumberStyles.Float, CultureInfo.InvariantCulture, out v)) days[c[0]] = v;
+            }
+        Sum();
+    }
+
+    // shortcut: activity since the last poll is lost when the dock closes or an undock lands during a running poll, poll on close if it matters
+    public void Update(ICollection<uint> mintty)
+    {
+        var now = DateTime.UtcNow;
+        var seen = new HashSet<string>();
+        bool dirty = false;
+        if (mintty.Count > 0)
+            foreach (var pid in ClaudePids(mintty))
+                foreach (var f in Transcripts(pid))
+                {
+                    seen.Add(f);
+                    Log g;
+                    long len = new FileInfo(f).Length;
+                    // a transcript that already existed is counted from now on, one born since the last poll from its start
+                    if (!logs.TryGetValue(f, out g)) logs[f] = g = new Log { Offset = File.GetCreationTimeUtc(f) > lastPoll ? 0 : len };
+                    if (len < g.Offset) g.Offset = len;
+                    if (len == g.Offset) continue;
+                    var buf = new byte[len - g.Offset];
+                    int n = 0;
+                    using (var fs = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    {
+                        fs.Seek(g.Offset, SeekOrigin.Begin);
+                        for (int r; n < buf.Length && (r = fs.Read(buf, n, buf.Length - n)) > 0; ) n += r;
+                    }
+                    int end = n > 0 ? Array.LastIndexOf(buf, (byte)'\n', n - 1) : -1;
+                    if (end < 0) continue;
+                    g.Offset += end + 1;
+                    foreach (var line in Encoding.UTF8.GetString(buf, 0, end).Split('\n'))
+                        Feed(g, line, delegate(DateTime a, DateTime b) { Add(days, a, b); dirty = true; });
+                }
+        foreach (var f in new List<string>(logs.Keys)) if (!seen.Contains(f)) logs.Remove(f);
+        lastPoll = now;
+        if (dirty) Save();
+        Sum();
+    }
+
+    // working = from a prompt or tool result until a reply that ends the turn; gaps over 15 minutes are treated as idle
+    public static void Feed(Log g, string line, Action<DateTime, DateTime> add)
+    {
+        Match t = TypeRx.Match(line), s = TsRx.Match(line);
+        DateTime ts;
+        if (!t.Success || !s.Success || !DateTime.TryParse(s.Groups[1].Value, CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out ts)) return;
+        if (g.Working && ts > g.Last && ts - g.Last <= Gap) add(g.Last, ts);
+        if (ts > g.Last) g.Last = ts;
+        if (t.Groups[1].Value == "user") g.Working = true;
+        else
+        {
+            var st = StopRx.Match(line);
+            if (st.Success) g.Working = st.Groups[1].Value == "tool_use";
+        }
+    }
+
+    public static void Add(IDictionary<string, double> days, DateTime a, DateTime b)
+    {
+        a = a.ToLocalTime();
+        b = b.ToLocalTime();
+        while (a < b)
+        {
+            var cut = a.Date.AddDays(1) < b ? a.Date.AddDays(1) : b;
+            var k = a.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            double v;
+            days.TryGetValue(k, out v);
+            days[k] = v + (cut - a).TotalSeconds;
+            a = cut;
+        }
+    }
+
+    // Windows parent ids break inside Git Bash, so the claude -> bash -> mintty chain comes from the MSYS process table
+    static List<uint> ClaudePids(ICollection<uint> mintty)
+    {
+        var psi = new ProcessStartInfo(@"C:\Program Files\Git\usr\bin\ps.exe", "-a") { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true };
+        string text;
+        using (var p = Process.Start(psi)) { text = p.StandardOutput.ReadToEnd(); p.WaitForExit(); }
+        var procs = new Dictionary<string, string[]>();
+        foreach (var l in text.Split('\n'))
+        {
+            var c = l.Split(new[] { ' ', '\t', '\r' }, StringSplitOptions.RemoveEmptyEntries);
+            if (c.Length > 0 && !char.IsDigit(c[0][0])) { var t = new string[c.Length - 1]; Array.Copy(c, 1, t, 0, t.Length); c = t; } // status flag column
+            if (c.Length >= 8) procs[c[0]] = c;
+        }
+        var pids = new List<uint>();
+        foreach (var c in procs.Values)
+        {
+            if (!c[c.Length - 1].EndsWith("/claude")) continue;
+            var up = c;
+            for (int i = 0; i < 10 && up != null && !up[up.Length - 1].EndsWith("/mintty"); i++)
+                if (!procs.TryGetValue(up[1], out up)) up = null;
+            uint w, cw;
+            if (up != null && uint.TryParse(up[3], out w) && mintty.Contains(w) && uint.TryParse(c[3], out cw)) pids.Add(cw);
+        }
+        return pids;
+    }
+
+    static List<string> Transcripts(uint pid)
+    {
+        var files = new List<string>();
+        var info = Path.Combine(Home, "sessions", pid + ".json");
+        if (!File.Exists(info)) return files;
+        var m = SidRx.Match(File.ReadAllText(info));
+        if (!m.Success) return files;
+        string sid = m.Groups[1].Value;
+        foreach (var dir in Directory.GetDirectories(Path.Combine(Home, "projects")))
+        {
+            var f = Path.Combine(dir, sid + ".jsonl");
+            if (File.Exists(f)) files.Add(f);
+            var sub = Path.Combine(dir, sid, "subagents");
+            if (Directory.Exists(sub)) files.AddRange(Directory.GetFiles(sub, "*.jsonl"));
+        }
+        return files;
+    }
+
+    void Save()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(store));
+        var sb = new StringBuilder();
+        foreach (var kv in days) sb.Append(kv.Key).Append(' ').Append(kv.Value.ToString("0.###", CultureInfo.InvariantCulture)).Append('\n');
+        string tmp = store + ".tmp";
+        File.WriteAllText(tmp, sb.ToString());
+        if (File.Exists(store)) File.Replace(tmp, store, null);
+        else File.Move(tmp, store);
+    }
+
+    void Sum()
+    {
+        double total = 0, today;
+        foreach (var v in days.Values) total += v;
+        days.TryGetValue(DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), out today);
+        Today = today;
+        Total = total;
+    }
+
+    public static string Fmt(double sec)
+    {
+        long m = (long)(sec / 60);
+        return m >= 60 ? m / 60 + "h " + (m % 60).ToString("00") + "m" : m + "m";
+    }
+}
+
 class Dock : Form
 {
     class Item { public IntPtr H, Hook; public N.RECT Orig; }
@@ -58,6 +228,9 @@ class Dock : Form
     readonly Overlay overlay = new Overlay();
     readonly Timer dragTimer = new Timer { Interval = 30 };
     readonly ITaskbarList taskbar = (ITaskbarList)new TaskbarList();
+    readonly AgentTime agent = new AgentTime();
+    readonly Timer agentTimer = new Timer { Interval = 60000 };
+    int polling;
     IntPtr dragging;
     int pending;
     DateTime pendingUntil;
@@ -84,6 +257,26 @@ class Dock : Form
         Resize += delegate { OnResized(); };
         Activated += delegate { Raise(Handle); };
         dragTimer.Tick += delegate { ShowPreview(); };
+        agentTimer.Tick += delegate { Poll(); };
+        agentTimer.Start();
+    }
+
+    void Poll()
+    {
+        if (System.Threading.Interlocked.Exchange(ref polling, 1) == 1) return;
+        var pids = new HashSet<uint>();
+        foreach (var it in items)
+        {
+            uint pid;
+            N.GetWindowThreadProcessId(it.H, out pid);
+            pids.Add(pid);
+        }
+        System.Threading.ThreadPool.QueueUserWorkItem(delegate
+        {
+            try { agent.Update(pids); } catch (Exception) { } // a locked or vanished transcript just waits for the next poll
+            polling = 0;
+            try { BeginInvoke((Action)delegate { Invalidate(new Rectangle(0, 0, ClientSize.Width, BarH)); }); } catch (Exception) { }
+        });
     }
 
     int Px(int dip) { return (int)(dip * N.GetDpiForWindow(Handle) / 96); }
@@ -187,11 +380,13 @@ class Dock : Form
         N.GetWindowThreadProcessId(h, out pid);
         it.Hook = N.SetWinEventHook(N.EVENT_OBJECT_LOCATIONCHANGE, N.EVENT_OBJECT_LOCATIONCHANGE, IntPtr.Zero, proc, pid, 0, N.WINEVENT_OUTOFCONTEXT);
         taskbar.DeleteTab(h);
+        BeginInvoke((Action)Poll); // after the caller adds it: its transcripts start counting from here
         return it;
     }
 
     void Untrack(int idx, bool showTab)
     {
+        Poll();
         N.UnhookWinEvent(items[idx].Hook);
         if (showTab) taskbar.AddTab(items[idx].H);
         items.RemoveAt(idx);
@@ -346,7 +541,11 @@ class Dock : Form
         {
             TextRenderer.DrawText(e.Graphics, "+  Git Bash", font, b[0], Color.White,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-            TextRenderer.DrawText(e.Graphics, Text, font, Rectangle.FromLTRB(b[0].Right + Px(12), b[0].Top, b[1].Left, b[0].Bottom),
+            string at = "Agent Time   Today " + AgentTime.Fmt(agent.Today) + "   Total " + AgentTime.Fmt(agent.Total);
+            int aw = TextRenderer.MeasureText(e.Graphics, at, font).Width, ax = b[1].Left - Px(12) - aw;
+            TextRenderer.DrawText(e.Graphics, at, font, Rectangle.FromLTRB(ax, b[0].Top, b[1].Left - Px(12), b[0].Bottom),
+                Color.FromArgb(255, 210, 63), TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(e.Graphics, Text, font, Rectangle.FromLTRB(b[0].Right + Px(12), b[0].Top, ax - Px(12), b[0].Bottom),
                 Color.FromArgb(190, 190, 190), TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
         }
         using (var pen = new Pen(Color.White, Math.Max(1, Px(1))))
@@ -484,6 +683,23 @@ class Dock : Form
             delegate { }, 0, 0, N.WINEVENT_OUTOFCONTEXT);
         Check(hk != IntPtr.Zero, "event hook installs");
         N.UnhookWinEvent(hk);
+        var t0 = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Local).ToUniversalTime();
+        var log = new AgentTime.Log();
+        double worked = 0;
+        object[] seq = { "user", 0, "tool_use", 60, "user", 120, "end_turn", 180, "user", 7200, "end_turn", 7230,
+            "user", 8000, "tool_use", 8010, "user", 9210, "end_turn", 9215 };
+        for (int i = 0; i < seq.Length; i += 2)
+        {
+            string kind = (string)seq[i], ts = t0.AddSeconds((int)seq[i + 1]).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+            string line = kind == "user" ? "{\"type\":\"user\",\"timestamp\":\"" + ts + "\"}"
+                : "{\"type\":\"assistant\",\"timestamp\":\"" + ts + "\",\"message\":{\"stop_reason\":\"" + kind + "\"}}";
+            AgentTime.Feed(log, line, delegate(DateTime x, DateTime y) { worked += (y - x).TotalSeconds; });
+        }
+        Check(worked == 225, "agent time: work turns counted, idle and 20-minute gaps skipped (" + worked + ")");
+        var days = new SortedDictionary<string, double>();
+        AgentTime.Add(days, new DateTime(2026, 1, 1, 23, 50, 0, DateTimeKind.Local).ToUniversalTime(),
+            new DateTime(2026, 1, 2, 0, 10, 0, DateTimeKind.Local).ToUniversalTime());
+        Check(days.Count == 2 && days["2026-01-01"] == 600 && days["2026-01-02"] == 600, "agent time: split at local midnight");
         return 0;
     }
 
