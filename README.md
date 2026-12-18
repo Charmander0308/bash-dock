@@ -26,6 +26,7 @@ Git Bash 창 여러 개를 한 창 안에 바둑판으로 모아 주는 Windows 
 - **빼기:** 안의 창을 Bash Dock 밖으로 끌어다 놓는다. 작업 표시줄에도 다시 따로 보인다.
 - **배치:** 창 수에 맞춰 바둑판으로 나눈다(4개는 2×2, 5개는 위 3개·아래 2개).
 - **창 크기:** 가장자리를 끌어 크기를 바꾸고, 위쪽 막대를 두 번 누르거나 □ 버튼으로 화면 가득·원래 크기를 오간다.
+- **Agent Time:** 위쪽 막대 오른쪽에 Bash Dock에 넣은 Git Bash 창 안의 Claude Code 세션이 일한 시간을 `Today`(오늘)와 `Total`(누적)로 보여 준다. 세션마다 질문·도구 결과부터 답을 끝낼 때까지를 일한 시간으로 세고, 여러 세션과 서브에이전트의 시간은 더한다(3개가 1시간씩 일하면 3시간). 15분 넘게 기록이 없던 구간은 빼고, 창을 넣은 뒤부터만 센다. 1분마다 갱신하며 누적값은 `%APPDATA%\BashDock\agent-time.txt`에 날짜별로 저장한다.
 - **닫기:** Git Bash 창을 닫으면 남은 창끼리 다시 나눈다. Bash Dock을 닫으면 모았던 창은 끄지 않고 처음 자리와 크기로 돌려놓는다.
 
 ![여러 작업을 띄운 모습(일부 내용은 가림)](docs/screenshot-work.png)
@@ -34,6 +35,6 @@ Git Bash 창 여러 개를 한 창 안에 바둑판으로 모아 주는 Windows 
 
 ```
 build.cmd                    # BashDock.cs → BashDock.exe (.NET Framework 4 의 csc.exe 사용)
-BashDock.exe --selftest      # 바둑판 배치·이벤트 훅 확인, 통과하면 종료 코드 0
+BashDock.exe --selftest      # 바둑판 배치·이벤트 훅·Agent Time 계산 확인, 통과하면 종료 코드 0
 powershell -File make-icon.ps1   # 아이콘(BashDock.ico)을 다시 그린다
 ```
